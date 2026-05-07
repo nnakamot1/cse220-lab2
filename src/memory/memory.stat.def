@@ -226,6 +226,10 @@ DEF_STAT(  DCACHE_MISS_ST_OFFPATH	   , DIST  , NO_RATIO  )
 
 DEF_STAT(  DCACHE_MISS_WAITMEM             , COUNT , NO_RATIO  ) // DCACHE could not insert request into L2
 
+DEF_STAT(  DCACHE_MISS_COMPULSORY          , COUNT , NO_RATIO  ) // 3C: cold/compulsory miss
+DEF_STAT(  DCACHE_MISS_CAPACITY            , COUNT , NO_RATIO  ) // 3C: capacity miss (FA cache also missed)
+DEF_STAT(  DCACHE_MISS_CONFLICT            , COUNT , NO_RATIO  ) // 3C: conflict miss (FA cache would hit)
+
 //Page mode row buffer hit or miss
 DEF_STAT(  MEM_REQ_ROW_BUFFER_HITS	       , DIST  , NO_RATIO  )
 DEF_STAT(  MEM_REQ_ROW_BUFFER_MISSES	   , COUNT , NO_RATIO  )  
