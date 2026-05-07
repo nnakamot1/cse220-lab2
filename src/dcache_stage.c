@@ -52,6 +52,7 @@
 
 #include "cmp_model.h"
 #include "map.h"
+#include "miss_3c.h"
 #include "model.h"
 #include "statistics.h"
 #include "thread.h"
@@ -122,6 +123,8 @@ void init_dcache_stage(uns8 proc_id, const char* name) {
                sizeof(Dcache_Data), DCACHE_REPL);
 
   memset(dc->rand_wb_state, 0, NUM_ELEMENTS(dc->rand_wb_state));
+
+  miss_3c_init(proc_id, DCACHE_SIZE / DCACHE_LINE_SIZE);
 }
 
 void reset_dcache_stage(void) {
@@ -283,6 +286,10 @@ void update_dcache_stage(Stage_Data* src_sd) {
       }
       continue;
     }
+
+    /* Update FA LRU state on hits; misses are classified in dcache_cacheline_miss. */
+    if (!op->off_path && line)
+      miss_3c_hit(op->proc_id, line_addr);
 
     if (line) {
       dcache_cacheline_hit(op, line_addr, line);
@@ -631,6 +638,7 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ONPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_ONPATH);
+        miss_3c_miss(op->proc_id, line_addr);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD);
       } else {
@@ -660,6 +668,7 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ONPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_ONPATH);
+        miss_3c_miss(op->proc_id, line_addr);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD);
       } else {
@@ -691,6 +700,7 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ONPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ST_ONPATH);
+        miss_3c_miss(op->proc_id, line_addr);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_ST);
       } else {
