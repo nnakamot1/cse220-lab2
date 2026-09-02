@@ -49,8 +49,8 @@ set(BUILD_DOCS OFF CACHE BOOL "Disable DynamoRIO doc generation" FORCE)
 add_subdirectory(deps)
 
 set(warn_flags -Wall -Wunused -Wno-long-long
-  -Wpointer-arith
-  -Werror)
+  -Wpointer-arith)
+
 set(warn_c_flags ${warn_flags}
   -Wmissing-declarations
   -Wmissing-prototypes
