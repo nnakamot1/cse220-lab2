@@ -46,6 +46,8 @@ if(DEFINED ENV{SCARAB_ENABLE_PT_MEMTRACE})
     ${CMAKE_CURRENT_SOURCE_DIR}/dynamorio/third_party/zlib/contrib/
     )
 
+  target_compile_definitions(pt_memtrace INTERFACE UNIX LINUX X86_64)
+
   target_link_libraries(pt_memtrace
     INTERFACE
     drmemtrace_raw2trace
