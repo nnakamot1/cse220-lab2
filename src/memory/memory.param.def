@@ -250,6 +250,10 @@ DEF_PARAM(allow_type_matches, ALLOW_TYPE_MATCHES, Flag, Flag, FALSE, )
 /* prefetcher */
 DEF_PARAM(stream_prefetch_on, STREAM_PREFETCH_ON, Flag, Flag, FALSE, )
 
+/* victim cache */
+DEF_PARAM(victim_cache_enable, VICTIM_CACHE_ENABLE, Flag, Flag, FALSE, )
+DEF_PARAM(victim_cache_size, VICTIM_CACHE_SIZE, uns, uns, 5, )
+
 /* dcache prefetcher cache */
 DEF_PARAM(dc_pref_cache_enable, DC_PREF_CACHE_ENABLE, Flag, Flag, FALSE, )
 DEF_PARAM(dc_pref_cache_cycle, DC_PREF_CACHE_CYCLE, uns, uns, 0, )

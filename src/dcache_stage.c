@@ -36,6 +36,8 @@
 #include "globals/global_vars.h"
 #include "globals/utils.h"
 
+#include "libs/hash_lib.h"
+
 #include "debug/debug.param.h"
 #include "debug/debug_macros.h"
 #include "debug/debug_print.h"
@@ -52,7 +54,6 @@
 
 #include "cmp_model.h"
 #include "map.h"
-#include "miss_3c.h"
 #include "model.h"
 #include "statistics.h"
 #include "thread.h"
@@ -62,11 +63,33 @@
 
 #define DEBUG(proc_id, args...) _DEBUG(proc_id, DEBUG_DCACHE_STAGE, ##args)
 #define STAGE_MAX_OP_COUNT NUM_FUS
+#define DCACHE_3C_MIN_HASH_BUCKETS 1024U
+#define DCACHE_3C_MAX_HASH_BUCKETS 65536U
+
+/**************************************************************************************/
+/* Types */
+
+typedef struct Dcache_3c_Fa_Entry_struct {
+  Addr line_addr;
+  struct Dcache_3c_Fa_Entry_struct* prev;
+  struct Dcache_3c_Fa_Entry_struct* next;
+} Dcache_3c_Fa_Entry;
+
+typedef struct Dcache_3c_Tracker_struct {
+  Flag initialized;
+  uns capacity;
+  uns fa_size;
+  Hash_Table seen_lines;
+  Hash_Table fa_lines;
+  Dcache_3c_Fa_Entry* fa_mru;
+  Dcache_3c_Fa_Entry* fa_lru;
+} Dcache_3c_Tracker;
 
 /**************************************************************************************/
 /* Global Variables */
 
 Dcache_Stage* dc = NULL;
+static Dcache_3c_Tracker dcache_3c_trackers[MAX_NUM_PROCS];
 
 /**************************************************************************************/
 /* Prototypes for Inline Methods */
@@ -85,6 +108,19 @@ static inline void dcache_miss_extra_access(Op* op, Cache* cache, Addr line_addr
 
 static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req);
 static inline void dcache_fill_process_cacheline(Mem_Req* req, Dcache_Data* data);
+
+static inline Dcache_Data* victim_cache_access(Op* op, Addr line_addr);
+
+static void dcache_3c_init(uns8 proc_id, uns num_lines);
+static inline void dcache_3c_hit(uns8 proc_id, Addr line_addr);
+static inline void dcache_3c_miss(uns8 proc_id, Addr line_addr, Flag count_stats);
+static inline void dcache_3c_fill(uns8 proc_id, Addr line_addr);
+static inline Flag dcache_3c_fa_hit(Dcache_3c_Tracker* tracker, Addr line_addr);
+static inline Flag dcache_3c_fa_access(Dcache_3c_Tracker* tracker, Addr line_addr);
+static inline void dcache_3c_fa_unlink(Dcache_3c_Tracker* tracker, Dcache_3c_Fa_Entry* entry);
+static inline void dcache_3c_fa_push_mru(Dcache_3c_Tracker* tracker, Dcache_3c_Fa_Entry* entry);
+static inline uns dcache_3c_hash_buckets(uns num_lines, uns scale);
+static inline int64 dcache_3c_key(Addr line_addr);
 
 /**************************************************************************************/
 /* External Interfaces for CMP Model */
@@ -122,9 +158,15 @@ void init_dcache_stage(uns8 proc_id, const char* name) {
     init_cache(&dc->pref_dcache, "DC_PREF_CACHE", DC_PREF_CACHE_SIZE, DC_PREF_CACHE_ASSOC, DCACHE_LINE_SIZE,
                sizeof(Dcache_Data), DCACHE_REPL);
 
+  if (VICTIM_CACHE_ENABLE)
+    init_cache(&dc->victim_cache, "VICTIM_CACHE",
+               VICTIM_CACHE_SIZE * DCACHE_LINE_SIZE,  /* total bytes */
+               VICTIM_CACHE_SIZE,                      /* assoc = entries → fully-associative */
+               DCACHE_LINE_SIZE, sizeof(Dcache_Data), REPL_TRUE_LRU);
+
   memset(dc->rand_wb_state, 0, NUM_ELEMENTS(dc->rand_wb_state));
 
-  miss_3c_init(proc_id, DCACHE_SIZE / DCACHE_LINE_SIZE);
+  dcache_3c_init(proc_id, DCACHE_SIZE / DCACHE_LINE_SIZE);
 }
 
 void reset_dcache_stage(void) {
@@ -270,6 +312,11 @@ void update_dcache_stage(Stage_Data* src_sd) {
       line = dc_pref_cache_access(op);
     }
 
+    // if the data hits the victim cache, swap it back into dcache
+    if (VICTIM_CACHE_ENABLE && !line) {
+      line = victim_cache_access(op, line_addr);
+    }
+
     op->oracle_info.dcmiss = FALSE;
     if (PERFECT_DCACHE) {
       if (!op->off_path) {
@@ -287,9 +334,9 @@ void update_dcache_stage(Stage_Data* src_sd) {
       continue;
     }
 
-    /* Update FA LRU state on hits; misses are classified in dcache_cacheline_miss. */
-    if (!op->off_path && line)
-      miss_3c_hit(op->proc_id, line_addr);
+    /* Keep the 3C shadow cache in step with every real dcache hit. */
+    if (line)
+      dcache_3c_hit(op->proc_id, line_addr);
 
     if (line) {
       dcache_cacheline_hit(op, line_addr, line);
@@ -365,6 +412,10 @@ Flag dcache_fill_line(Mem_Req* req) {
   /* update cacheline fields and wake up dependent ops */
   dcache_fill_process_cacheline(req, data);
 
+  if (!(DC_PREF_CACHE_ENABLE &&
+        ((USE_CONFIRMED_OFF ? req->off_path_confirmed : req->off_path) || req->type == MRT_DPRF)))
+    dcache_3c_fill(req->proc_id, req->addr);
+
   cycle_count = old_cycle_count;
   return SUCCESS;
 }
@@ -386,6 +437,146 @@ static inline void dcache_stage_remove_src_op(Stage_Data* src_sd, int ii) {
   src_sd->ops[ii] = NULL;
   src_sd->op_count--;
   ASSERT(dc->proc_id, src_sd->op_count >= 0);
+}
+
+static void dcache_3c_init(uns8 proc_id, uns num_lines) {
+  ASSERT(proc_id, proc_id < MAX_NUM_PROCS);
+
+  Dcache_3c_Tracker* tracker = &dcache_3c_trackers[proc_id];
+  if (tracker->initialized) {
+    hash_table_clear(&tracker->seen_lines);
+    hash_table_clear(&tracker->fa_lines);
+  } else {
+    init_hash_table(&tracker->seen_lines, "dcache 3c seen lines", dcache_3c_hash_buckets(num_lines, 16),
+                    sizeof(Flag));
+    init_hash_table(&tracker->fa_lines, "dcache 3c fully associative lines", dcache_3c_hash_buckets(num_lines, 4),
+                    sizeof(Dcache_3c_Fa_Entry));
+    tracker->initialized = TRUE;
+  }
+
+  tracker->capacity = MAX2(num_lines, 1U);
+  tracker->fa_size = 0;
+  tracker->fa_mru = NULL;
+  tracker->fa_lru = NULL;
+}
+
+static inline void dcache_3c_hit(uns8 proc_id, Addr line_addr) {
+  ASSERT(proc_id, proc_id < MAX_NUM_PROCS);
+  Dcache_3c_Tracker* tracker = &dcache_3c_trackers[proc_id];
+  ASSERT(proc_id, tracker->initialized);
+
+  Flag new_entry;
+  (void)hash_table_access_create(&tracker->seen_lines, dcache_3c_key(line_addr), &new_entry);
+  dcache_3c_fa_access(tracker, line_addr);
+}
+
+static inline void dcache_3c_miss(uns8 proc_id, Addr line_addr, Flag count_stats) {
+  ASSERT(proc_id, proc_id < MAX_NUM_PROCS);
+  Dcache_3c_Tracker* tracker = &dcache_3c_trackers[proc_id];
+  ASSERT(proc_id, tracker->initialized);
+
+  Flag new_entry;
+  (void)hash_table_access_create(&tracker->seen_lines, dcache_3c_key(line_addr), &new_entry);
+  Flag fa_hit = dcache_3c_fa_hit(tracker, line_addr);
+
+  if (!count_stats)
+    return;
+
+  if (new_entry) {
+    STAT_EVENT(proc_id, DCACHE_MISS_COMPULSORY);
+  } else if (!fa_hit) {
+    STAT_EVENT(proc_id, DCACHE_MISS_CAPACITY);
+  } else {
+    STAT_EVENT(proc_id, DCACHE_MISS_CONFLICT);
+  }
+}
+
+static inline void dcache_3c_fill(uns8 proc_id, Addr line_addr) {
+  ASSERT(proc_id, proc_id < MAX_NUM_PROCS);
+  Dcache_3c_Tracker* tracker = &dcache_3c_trackers[proc_id];
+  ASSERT(proc_id, tracker->initialized);
+
+  dcache_3c_fa_access(tracker, line_addr);
+}
+
+static inline Flag dcache_3c_fa_hit(Dcache_3c_Tracker* tracker, Addr line_addr) {
+  int64 key = dcache_3c_key(line_addr);
+  Dcache_3c_Fa_Entry* entry = (Dcache_3c_Fa_Entry*)hash_table_access(&tracker->fa_lines, key);
+
+  if (entry) {
+    dcache_3c_fa_unlink(tracker, entry);
+    dcache_3c_fa_push_mru(tracker, entry);
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+static inline Flag dcache_3c_fa_access(Dcache_3c_Tracker* tracker, Addr line_addr) {
+  if (dcache_3c_fa_hit(tracker, line_addr))
+    return TRUE;
+
+  int64 key = dcache_3c_key(line_addr);
+
+  if (tracker->fa_size >= tracker->capacity) {
+    Dcache_3c_Fa_Entry* victim = tracker->fa_lru;
+    ASSERT(0, victim);
+    dcache_3c_fa_unlink(tracker, victim);
+    Flag deleted = hash_table_access_delete(&tracker->fa_lines, dcache_3c_key(victim->line_addr));
+    ASSERT(0, deleted);
+    tracker->fa_size--;
+  }
+
+  Flag new_entry;
+  Dcache_3c_Fa_Entry* entry = (Dcache_3c_Fa_Entry*)hash_table_access_create(&tracker->fa_lines, key, &new_entry);
+  ASSERT(0, new_entry);
+  entry->line_addr = line_addr;
+  entry->prev = NULL;
+  entry->next = NULL;
+  dcache_3c_fa_push_mru(tracker, entry);
+  tracker->fa_size++;
+  return FALSE;
+}
+
+static inline void dcache_3c_fa_unlink(Dcache_3c_Tracker* tracker, Dcache_3c_Fa_Entry* entry) {
+  if (entry->prev)
+    entry->prev->next = entry->next;
+  else
+    tracker->fa_mru = entry->next;
+
+  if (entry->next)
+    entry->next->prev = entry->prev;
+  else
+    tracker->fa_lru = entry->prev;
+
+  entry->prev = NULL;
+  entry->next = NULL;
+}
+
+static inline void dcache_3c_fa_push_mru(Dcache_3c_Tracker* tracker, Dcache_3c_Fa_Entry* entry) {
+  entry->prev = NULL;
+  entry->next = tracker->fa_mru;
+
+  if (tracker->fa_mru)
+    tracker->fa_mru->prev = entry;
+  else
+    tracker->fa_lru = entry;
+
+  tracker->fa_mru = entry;
+}
+
+static inline uns dcache_3c_hash_buckets(uns num_lines, uns scale) {
+  uns min_buckets = num_lines * scale;
+  min_buckets = MAX2(min_buckets, DCACHE_3C_MIN_HASH_BUCKETS);
+
+  uns buckets = 1;
+  while (buckets < min_buckets && buckets < DCACHE_3C_MAX_HASH_BUCKETS)
+    buckets <<= 1;
+  return buckets;
+}
+
+static inline int64 dcache_3c_key(Addr line_addr) {
+  return (int64)(line_addr >> LOG2(DCACHE_LINE_SIZE));
 }
 
 static inline Flag dcache_stage_addr_unready(Op* op) {
@@ -540,6 +731,55 @@ static inline Flag dcache_miss_new_mem_req(Op* op, Addr line_addr, Mem_Req_Type 
                      DCACHE_CYCLES - 1 + op->inst_info->extra_ld_latency, op, dcache_fill_line, op->unique_num, 0);
 }
 
+/* victim_cache_access: called on a dcache miss to check the victim cache.
+ * On a hit, swaps the VC line back into the dcache (and the displaced dcache
+ * line goes into the VC) and returns a pointer to the newly installed dcache
+ * slot so the caller treats the operation as a dcache hit.
+ * Returns NULL on a VC miss. */
+static inline Dcache_Data* victim_cache_access(Op* op, Addr line_addr) {
+  Addr vc_hit_addr;
+  Dcache_Data* vc_data =
+      (Dcache_Data*)cache_access(&dc->victim_cache, op->oracle_info.va, &vc_hit_addr, FALSE);
+  if (!vc_data)
+    return NULL;
+
+  /* Save the VC line's metadata before we invalidate it. */
+  Dcache_Data saved = *vc_data;
+
+  /* Remove from victim cache. */
+  Addr inval_dummy;
+  cache_invalidate(&dc->victim_cache, op->oracle_info.va, &inval_dummy);
+
+  /* Save what dcache will evict before cache_insert overwrites it. */
+  Addr dc_repl_addr;
+  Flag dc_repl_valid;
+  Dcache_Data* dc_repl_data =
+      (Dcache_Data*)get_next_repl_line(&dc->dcache, dc->proc_id, vc_hit_addr, &dc_repl_addr, &dc_repl_valid);
+  Dcache_Data saved_dc_evict;
+  Flag has_dc_evict = FALSE;
+  if (dc_repl_valid && dc_repl_addr != 0) {
+    saved_dc_evict = *dc_repl_data;
+    has_dc_evict = TRUE;
+  }
+
+  /* Insert VC line into dcache. */
+  Addr dc_new_line_addr, dc_repl_out;
+  Dcache_Data* dc_slot =
+      (Dcache_Data*)cache_insert(&dc->dcache, dc->proc_id, vc_hit_addr, &dc_new_line_addr, &dc_repl_out);
+  *dc_slot = saved;
+
+  /* Push the displaced dcache line into the victim cache. */
+  if (has_dc_evict) {
+    Addr vc_new_line, vc_new_repl;
+    Dcache_Data* vc_slot =
+        (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, dc_repl_addr, &vc_new_line, &vc_new_repl);
+    if (vc_slot)
+      *vc_slot = saved_dc_evict;
+  }
+
+  return dc_slot;
+}
+
 static inline void dcache_cacheline_hit(Op* op, Addr line_addr, Dcache_Data* line) {
   /* prefetching handle */
   if (PREF_FRAMEWORK_ON && (PREF_UPDATE_ON_WRONGPATH || !op->off_path)) {
@@ -634,11 +874,11 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         dcache_miss_extra_access(op, &dc->dcache, line_addr, dc->proc_id, DCACHE_CYCLES);
       }
 
+      dcache_3c_miss(op->proc_id, line_addr, !op->off_path);
       if (!op->off_path) {
         STAT_EVENT(op->proc_id, DCACHE_MISS);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ONPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_ONPATH);
-        miss_3c_miss(op->proc_id, line_addr);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD);
       } else {
@@ -664,11 +904,11 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         dcache_miss_extra_access(op, &dc->dcache, line_addr, dc->proc_id, DCACHE_CYCLES);
       }
 
+      dcache_3c_miss(op->proc_id, line_addr, !op->off_path);
       if (!op->off_path) {
         STAT_EVENT(op->proc_id, DCACHE_MISS);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ONPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_ONPATH);
-        miss_3c_miss(op->proc_id, line_addr);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD);
       } else {
@@ -696,11 +936,11 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         dcache_miss_extra_access(op, &dc->dcache, line_addr, dc->proc_id, DCACHE_CYCLES);
       }
 
+      dcache_3c_miss(op->proc_id, line_addr, !op->off_path);
       if (!op->off_path) {
         STAT_EVENT(op->proc_id, DCACHE_MISS);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ONPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ST_ONPATH);
-        miss_3c_miss(op->proc_id, line_addr);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_ST);
       } else {
@@ -772,6 +1012,14 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
     STAT_EVENT(dc->proc_id, DCACHE_WB_REQ);
   }
 
+  /* Save evicted line data for victim cache before cache_insert overwrites it. */
+  Dcache_Data saved_repl_data;
+  Flag save_for_vc = FALSE;
+  if (VICTIM_CACHE_ENABLE && repl_line_valid && repl_line_addr != 0) {
+    saved_repl_data = *data;
+    save_for_vc = TRUE;
+  }
+
   DEBUG(dc->proc_id,
         "Filling dcache  off_path:%d addr:0x%s  :%7d index:%7d op_count:%d "
         "oldest:%lld\n",
@@ -794,6 +1042,19 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
   } else {
     STAT_EVENT(dc->proc_id, DATA_LD_MEM_ACCESSES_ONPATH + req->off_path);
     INC_STAT_EVENT(dc->proc_id, DATA_LD_MEM_CYCLES_ONPATH + req->off_path, cycle_count - req->emitted_cycle);
+  }
+
+  /* Insert the evicted dcache line into the victim cache. Also remove the
+   * incoming line from the VC (it is now in dcache and VC copy is stale). */
+  if (VICTIM_CACHE_ENABLE) {
+    Addr vc_line_addr, vc_repl_addr;
+    cache_invalidate(&dc->victim_cache, req->addr, &vc_line_addr);
+    if (save_for_vc) {
+      Dcache_Data* vc_slot =
+          (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, repl_line_addr, &vc_line_addr, &vc_repl_addr);
+      if (vc_slot)
+        *vc_slot = saved_repl_data;
+    }
   }
 
   return data;
